@@ -74,6 +74,10 @@ a prompt. It renders the app's own login page instead when:
 - any `skipParams` query param is present (default `['signedOut']`). Point app
   logouts that land on the login page at `<login>?signedOut=1`, or logging out
   silently signs the employee back in.
+- this is the first visit after a logout through Microsoft (the 10-minute
+  `entra_signed_out` cookie, see below). It redirects to the same login page
+  with `?signedOut=1` (when `signedOut` is a skip param) and clears the cookie,
+  so later visits sign in as usual.
 - this app already auto-redirected in the last 60 s (`entra_auto` cookie). This
   loop guard stops a denied user, or a session cookie that didn't stick, from
   bouncing to Microsoft forever.
@@ -82,6 +86,25 @@ Options: `basePath` (default `/auth/microsoft`), `enabled`, `getReturnTo(req)`
 (default `req.query.returnTo`), `isSignedIn(req)` (default `false`; when true
 the request goes to the app's handler, which forwards signed-in users),
 `skipParams`.
+
+#### Logging out through Microsoft
+
+Entra's logout sends the browser back to the app's `post_logout_redirect_uri`,
+which usually leads to the login page. Without a guard, `autoSignIn` would send
+the employee straight back to Microsoft: a sign-in prompt right after signing
+out or, on a device with Windows SSO in the browser, a silent sign-in, so
+"Sign out" looks broken. `createEntraAuth`'s `POST <basePath>/logout` handles
+this itself. An app that builds the Entra logout URL itself calls
+`markSignedOut(req, res)` before redirecting:
+
+```js
+const { markSignedOut } = require('malco-entra-auth');
+
+markSignedOut(req, res);
+res.redirect(`https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/logout?${params}`);
+```
+
+A successful sign-in clears the mark.
 
 ### Auth flags
 
@@ -94,7 +117,7 @@ flipped off by setting `AUTH_LOCAL_ENABLED=false`.
 
 ## Exports
 
-`createEntraAuth`, `autoSignIn`, `signedCookieStateStore`, `sessionStateStore`,
+`createEntraAuth`, `autoSignIn`, `markSignedOut`, `signedCookieStateStore`, `sessionStateStore`,
 `sanitizeReturnTo`, `domainAllowed`, `SsoDeniedEvent`, `SSO_LOGIN_SUCCESS`
 (and `ssoEnabled` / `localLoginEnabled` from `malco-entra-auth/flags`).
 
