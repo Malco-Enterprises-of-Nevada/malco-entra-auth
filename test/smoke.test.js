@@ -5,6 +5,7 @@ const request = require('supertest');
 const {
   createEntraAuth,
   autoSignIn,
+  markSignedOut,
   sanitizeReturnTo,
   domainAllowed,
   signedCookieStateStore,
@@ -93,6 +94,65 @@ describe('router mount (session-app shape)', () => {
     const res = await request(buildApp()).get('/auth/microsoft/callback?code=abc');
     expect(res.status).toBe(403);
   });
+
+  test('POST /logout marks the browser signed out on the way to Entra', async () => {
+    const res = await request(buildApp()).post('/auth/microsoft/logout');
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toMatch(/^https:\/\/login\.microsoftonline\.com\/.+\/oauth2\/v2\.0\/logout/);
+    expect((res.headers['set-cookie'] || []).some((c) => /^entra_signed_out=1;.*HttpOnly.*SameSite=Lax/i.test(c))).toBe(
+      true
+    );
+  });
+
+  test('a successful sign-in clears a stale signed-out mark', async () => {
+    const msal = require('@azure/msal-node');
+    const spy = jest.spyOn(msal.ConfidentialClientApplication.prototype, 'acquireTokenByCode').mockResolvedValue({
+      idToken: 'id-token',
+      idTokenClaims: { oid: 'o', preferred_username: 'a@budgetlasvegas.com', name: 'A', roles: ['App.User'] },
+    });
+    try {
+      const app = express();
+      app.use((req, _res, next) => {
+        req.session = { entraAuth: { state: 's', verifier: 'v', returnTo: '/home' } };
+        next();
+      });
+      app.use(
+        '/auth/microsoft',
+        createEntraAuth({
+          tenantId: '11111111-1111-1111-1111-111111111111',
+          clientId: 'test-client-id',
+          clientSecret: 'test-client-secret',
+          redirectUri: 'http://localhost/auth/microsoft/callback',
+          onUser: async () => {},
+          logger: { warn() {}, error() {}, info() {} },
+        })
+      );
+      const res = await request(app)
+        .get('/auth/microsoft/callback?state=s&code=c')
+        .set('Cookie', 'entra_signed_out=1');
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toBe('/home');
+      expect((res.headers['set-cookie'] || []).some((c) => /^entra_signed_out=;/.test(c))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('markSignedOut', () => {
+  test('sets a short-lived, HttpOnly signed-out mark', async () => {
+    const app = express();
+    app.post('/logout', (req, res) => {
+      markSignedOut(req, res);
+      res.redirect('https://login.microsoftonline.com/t/oauth2/v2.0/logout');
+    });
+    const res = await request(app).post('/logout');
+    const cookie = (res.headers['set-cookie'] || []).find((c) => c.startsWith('entra_signed_out='));
+    expect(cookie).toMatch(/^entra_signed_out=1;/);
+    expect(cookie).toMatch(/Max-Age=600;/);
+    expect(cookie).toMatch(/Path=\//);
+    expect(cookie).toMatch(/HttpOnly/);
+  });
 });
 
 describe('autoSignIn (login page forwards straight to Microsoft)', () => {
@@ -169,6 +229,43 @@ describe('autoSignIn (login page forwards straight to Microsoft)', () => {
     const res = await request(buildApp({ isSignedIn: () => true })).get('/login');
     expect(res.status).toBe(200);
     expect(setCookies(res)).toHaveLength(0);
+  });
+
+  test('the first visit after a logout shows the login page as ?signedOut=1, once', async () => {
+    const app = buildApp();
+    const cleared = (res) => setCookies(res).some((c) => /^entra_signed_out=;/.test(c));
+
+    const res = await request(app).get('/login?returnTo=%2F').set('Cookie', 'entra_signed_out=1');
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe('/login?signedOut=1');
+    expect(cleared(res)).toBe(true);
+    expect(setCookies(res).some((c) => c.startsWith('entra_auto='))).toBe(false);
+
+    const landed = await request(app).get('/login?signedOut=1').set('Cookie', 'entra_signed_out=1');
+    expect(landed.status).toBe(200);
+    expect(cleared(landed)).toBe(true);
+
+    // without the mark, the next visit signs in as usual
+    expect((await request(app).get('/login')).status).toBe(302);
+  });
+
+  test('the signed-out redirect stays on the page where the login route is mounted', async () => {
+    const app = express();
+    const router = express.Router();
+    router.get('/login', autoSignIn({ enabled: () => true, basePath: '/admin/auth/microsoft' }), (req, res) =>
+      res.send('login page')
+    );
+    app.use('/admin', router);
+    const res = await request(app).get('/admin/login').set('Cookie', 'entra_signed_out=1');
+    expect(res.headers.location).toBe('/admin/login?signedOut=1');
+  });
+
+  test('after a logout, an app without ?signedOut in skipParams just renders its login page', async () => {
+    const res = await request(buildApp({ skipParams: ['timeout'] }))
+      .get('/login')
+      .set('Cookie', 'entra_signed_out=1');
+    expect(res.status).toBe(200);
+    expect(setCookies(res).some((c) => /^entra_signed_out=;/.test(c))).toBe(true);
   });
 
   test('loop guard: a second hit within the guard window renders the login page', async () => {
