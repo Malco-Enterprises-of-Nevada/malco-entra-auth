@@ -1,6 +1,6 @@
 # Tests on push/PR; publishes to the public npm registry when a GitHub Release
-# is created (same flow as NodeJS-Bluezone-HLLAPI). Requires the npm_token
-# repo secret.
+# is created. Publishing uses npm trusted publishing (OIDC): npm trusts this
+# workflow file, so no npm token is stored in the repo.
 
 name: Node.js Package
 
@@ -31,15 +31,17 @@ jobs:
     if: github.event_name == 'release'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: 24 # trusted publishing needs npm 11.5.1 or later
           registry-url: https://registry.npmjs.org/
-      - run: npm ci
+      # No npm ci: publish only packs files from the checkout, and skipping it keeps
+      # dependency install scripts out of a job that can get an npm publish token.
       - run: npm publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.npm_token }}
