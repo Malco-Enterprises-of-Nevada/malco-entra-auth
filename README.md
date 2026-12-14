@@ -101,5 +101,5 @@ flipped off by setting `AUTH_LOCAL_ENABLED=false`.
 ## Release
 
 Cut a GitHub Release — `.github/workflows/npm-publish.yml` tests and publishes
-to the public npm registry using the `npm_token` repo secret (same flow as
-`bluezone-hllapi`). Bump `version` in `package.json` before tagging.
+to the public npm registry with npm trusted publishing (no token: npm trusts
+that workflow file). Bump `version` in `package.json` before tagging.
