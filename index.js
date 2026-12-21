@@ -68,8 +68,24 @@ function hasCookie(req, name) {
 
 const AUTO_SIGN_IN_COOKIE = 'entra_auto';
 const LOCAL_LOGIN_COOKIE = 'entra_local';
+const SIGNED_OUT_COOKIE = 'entra_signed_out';
 const AUTO_SIGN_IN_GUARD_MS = 60 * 1000;
 const LOCAL_LOGIN_STICKY_MS = 15 * 60 * 1000;
+const SIGNED_OUT_MS = 10 * 60 * 1000;
+
+const cookieOptions = (req) => ({ httpOnly: true, sameSite: 'lax', secure: Boolean(req.secure), path: '/' });
+
+/**
+ * Call before redirecting to Entra's logout endpoint. Entra sends the browser back to the
+ * app's post-logout URL, which usually leads to the login page, where autoSignIn would sign
+ * the employee straight back in: a Microsoft prompt right after signing out, or a silent
+ * sign-in on a device with Windows SSO in the browser. This marks the browser so autoSignIn
+ * shows the login page (as `?signedOut=1`) once instead. createEntraAuth's POST /logout
+ * calls it itself; apps that build the Entra logout URL themselves call it.
+ */
+function markSignedOut(req, res) {
+  res.cookie(SIGNED_OUT_COOKIE, '1', { ...cookieOptions(req), maxAge: SIGNED_OUT_MS });
+}
 
 /**
  * Login-page middleware: when SSO is on, skip the app's login page and go straight to
@@ -82,6 +98,8 @@ const LOCAL_LOGIN_STICKY_MS = 15 * 60 * 1000;
  *   - `?local` is present (break-glass). Sticks for 15 min via a cookie so a failed local
  *     login that redirects back to the bare login page keeps showing the form.
  *   - any `skipParams` query param is present (e.g. `?signedOut=1` after an app logout)
+ *   - this is the first visit after a logout through Entra (markSignedOut). It redirects to
+ *     the same page with `?signedOut=1` when that is a skipParam, so the app can say so.
  *   - this app already auto-redirected in the last 60s. Loop guard: a deny page that links
  *     back to a gated page, or a session cookie that didn't stick, lands on the login page.
  *
@@ -115,9 +133,16 @@ function autoSignIn({
     if (isSignedIn(req)) return next();
 
     const query = req.query || {};
-    const cookieOpts = { httpOnly: true, sameSite: 'lax', secure: Boolean(req.secure), path: '/' };
+    const cookieOpts = cookieOptions(req);
     if (query.local !== undefined) {
       res.cookie(LOCAL_LOGIN_COOKIE, '1', { ...cookieOpts, maxAge: LOCAL_LOGIN_STICKY_MS });
+      return next();
+    }
+    if (hasCookie(req, SIGNED_OUT_COOKIE)) {
+      res.clearCookie(SIGNED_OUT_COOKIE, cookieOpts); // once: the next visit signs in as usual
+      if (query.signedOut === undefined && skipParams.includes('signedOut')) {
+        return res.redirect(`${sanitizeReturnTo(`${req.baseUrl || ''}${req.path || ''}`)}?signedOut=1`);
+      }
       return next();
     }
     if (skipParams.some((p) => query[p] !== undefined)) return next();
@@ -367,6 +392,8 @@ function createEntraAuth(opts) {
           // (6) keep the id_token for a clean front-channel logout
           if (req.session) req.session.idTokenHint = tokenResponse.idToken;
           if (logger.info) logger.info({ event: SSO_LOGIN_SUCCESS, email }, 'SSO login succeeded');
+          // signed back in: a stale logout mark must not show "signed out" on a later login page
+          if (hasCookie(req, SIGNED_OUT_COOKIE)) res.clearCookie(SIGNED_OUT_COOKIE, cookieOptions(req));
           if (req.session && typeof req.session.save === 'function') {
             req.session.save((err) => (err ? next(err) : res.redirect(returnTo || '/')));
           } else {
@@ -398,6 +425,7 @@ function createEntraAuth(opts) {
     if (postLogoutRedirectUri) params.set('post_logout_redirect_uri', postLogoutRedirectUri);
     if (idTokenHint) params.set('id_token_hint', idTokenHint);
     const dest = `${MS_LOGIN}/${tenantId}/oauth2/v2.0/logout?${params.toString()}`;
+    markSignedOut(req, res);
 
     if (req.session && typeof req.session.destroy === 'function') {
       req.session.destroy((err) => {
@@ -416,6 +444,7 @@ function createEntraAuth(opts) {
 module.exports = {
   createEntraAuth,
   autoSignIn,
+  markSignedOut,
   sanitizeReturnTo,
   domainAllowed,
   sessionStateStore,
