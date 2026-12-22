@@ -34,7 +34,7 @@
 
 const express = require('express');
 const msal = require('@azure/msal-node');
-const { ssoEnabled } = require('./flags');
+const { ssoEnabled, localLoginEnabled } = require('./flags');
 
 const MS_LOGIN = 'https://login.microsoftonline.com';
 
@@ -49,6 +49,8 @@ const SsoDeniedEvent = {
   ON_USER: 'SSO_LOGIN_DENIED',
 };
 const SSO_LOGIN_SUCCESS = 'SSO_LOGIN_SUCCESS';
+// Not a denial: a silent attempt that ended on the app's own login page.
+const SSO_SILENT_FALLBACK = 'SSO_SILENT_FALLBACK';
 
 /** Same-origin relative paths only. Blocks //evil.com, /\evil, absolute URLs. */
 function sanitizeReturnTo(value) {
@@ -91,7 +93,14 @@ function markSignedOut(req, res) {
  * Login-page middleware: when SSO is on, skip the app's login page and go straight to
  * `<basePath>/login`. Entra still holds the browser session from whichever fleet app the
  * employee signed in to first, so the hop completes without a prompt and they arrive
- * signed in. Falls through to the app's own login page (next()) when:
+ * signed in.
+ *
+ * While local login is on, the hop is silent (`prompt=none`): Entra never shows a page. Someone
+ * with no Microsoft session, or whose account has no access to the app, comes straight back to
+ * the app's own login page, which then stays put for 15 min. With local login off there is
+ * nothing to fall back to, so Entra prompts as usual.
+ *
+ * Falls through to the app's own login page (next()) when:
  *   - SSO is off, or the request isn't a top-level navigation (fetch, service-worker precache,
  *     or a page loading in an iframe: `Sec-Fetch-Dest` other than `document`)
  *   - `isSignedIn(req)` is true (the app's handler already forwards signed-in users)
@@ -109,6 +118,7 @@ function markSignedOut(req, res) {
  * @param {function} [opts.getReturnTo]  (req) => path to land on; sanitized. Default: ?returnTo
  * @param {function} [opts.isSignedIn]  (req) => true when the app already has a session
  * @param {string[]} [opts.skipParams=['signedOut']]
+ * @param {function} [opts.silent=localLoginEnabled]  () => true to never show a Microsoft page
  */
 function autoSignIn({
   basePath = '/auth/microsoft',
@@ -116,6 +126,7 @@ function autoSignIn({
   getReturnTo = (req) => req.query && req.query.returnTo,
   isSignedIn = () => false,
   skipParams = ['signedOut'],
+  silent = localLoginEnabled,
 } = {}) {
   // basePath '/' would otherwise give '//login', a protocol-relative URL to the host 'login'.
   // A loop, not /\/+$/: that regex is quadratic on a long run of slashes (CodeQL js/polynomial-redos).
@@ -155,7 +166,9 @@ function autoSignIn({
       returnTo = '/';
     }
     res.cookie(AUTO_SIGN_IN_COOKIE, '1', { ...cookieOpts, maxAge: AUTO_SIGN_IN_GUARD_MS });
-    return res.redirect(`${loginPath}?returnTo=${encodeURIComponent(sanitizeReturnTo(returnTo))}`);
+    const params = new URLSearchParams({ returnTo: sanitizeReturnTo(returnTo) });
+    if (silent()) params.set('silentFrom', sanitizeReturnTo(req.originalUrl)); // where to go back to if Entra can't
+    return res.redirect(`${loginPath}?${params.toString()}`);
   };
 }
 
@@ -293,7 +306,9 @@ function createEntraAuth(opts) {
       const { verifier, challenge } = await cryptoProvider.generatePkceCodes();
       const state = cryptoProvider.createNewGuid();
       const returnTo = sanitizeReturnTo(req.query && req.query.returnTo);
-      await stateStore.save(req, res, { state, verifier, returnTo });
+      // Set by autoSignIn: try without any Microsoft page, and go back to this login page if that fails.
+      const silentFrom = req.query && req.query.silentFrom ? sanitizeReturnTo(req.query.silentFrom) : undefined;
+      await stateStore.save(req, res, { state, verifier, returnTo, silentFrom });
       const url = await cca.getAuthCodeUrl({
         scopes,
         redirectUri,
@@ -301,6 +316,7 @@ function createEntraAuth(opts) {
         codeChallenge: challenge,
         codeChallengeMethod: 'S256',
         state,
+        ...(silentFrom && { prompt: 'none' }),
       });
       res.redirect(url);
     } catch (err) {
@@ -319,13 +335,28 @@ function createEntraAuth(opts) {
 
     const q = req.query || {};
 
+    // A silent attempt never ends on an error page: show the app's login page instead. The cookie
+    // keeps it there, so a failed local login doesn't bounce through Microsoft again.
+    const silentFrom = pending && pending.silentFrom && q.state === pending.state ? pending.silentFrom : null;
+    const deny = (status, message, details, text, level = 'warn') => {
+      // A failed token exchange is our fault (an expired client secret), so it always reaches the alerts.
+      if (!silentFrom || details.event === SsoDeniedEvent.TOKEN_EXCHANGE) logger[level](details, text);
+      if (!silentFrom) return denyError(res, status, message);
+      // The SSO alerts match the text SSO_LOGIN_DENIED anywhere in a line, so keep it out of this one.
+      const reason = details.event.replace('SSO_LOGIN_', '');
+      if (logger.info) logger.info({ ...details, event: SSO_SILENT_FALLBACK, reason }, 'Silent SSO not possible, showing the login page');
+      res.cookie(LOCAL_LOGIN_COOKIE, '1', { ...cookieOptions(req), maxAge: LOCAL_LOGIN_STICKY_MS });
+      return res.redirect(silentFrom);
+    };
+
     // Entra returned an explicit error (e.g. consent denied)
     if (q.error) {
-      logger.warn(
+      return deny(
+        403,
+        'Sign-in was cancelled or denied.',
         { event: SsoDeniedEvent.ENTRA_ERROR, error: q.error, desc: q.error_description },
         'Entra returned an auth error'
       );
-      return denyError(res, 403, 'Sign-in was cancelled or denied.');
     }
 
     // (1)(8) State check fails CLOSED.
@@ -360,11 +391,13 @@ function createEntraAuth(opts) {
         codeVerifier: verifier,
       });
     } catch (err) {
-      logger.error(
+      return deny(
+        403,
+        'Sign-in failed during token exchange. Please try again.',
         { event: SsoDeniedEvent.TOKEN_EXCHANGE, err: err && err.message },
-        'Token exchange failed'
+        'Token exchange failed',
+        'error'
       );
-      return denyError(res, 403, 'Sign-in failed during token exchange. Please try again.');
     }
 
     const c = tokenResponse.idTokenClaims || {};
@@ -378,11 +411,12 @@ function createEntraAuth(opts) {
 
     // (4) JIT guest / domain guard.
     if (email.includes('#ext#') || !domainAllowed(email, allowedDomains)) {
-      logger.warn(
+      return deny(
+        403,
+        'This account is not permitted to sign in.',
         { event: SsoDeniedEvent.GUEST_OR_DOMAIN, email },
         'Denied sign-in: guest account or disallowed email domain'
       );
-      return denyError(res, 403, 'This account is not permitted to sign in.');
     }
 
     const finish = () => {
@@ -402,11 +436,12 @@ function createEntraAuth(opts) {
         })
         .catch((err) => {
           // onUser throws to deny (e.g. empty roles / not provisioned)
-          logger.warn(
+          return deny(
+            403,
+            (err && err.publicMessage) || 'Access denied.',
             { event: SsoDeniedEvent.ON_USER, err: err && err.message, email },
             'onUser denied sign-in'
           );
-          return denyError(res, 403, (err && err.publicMessage) || 'Access denied.');
         });
     };
 
@@ -451,4 +486,5 @@ module.exports = {
   signedCookieStateStore,
   SsoDeniedEvent,
   SSO_LOGIN_SUCCESS,
+  SSO_SILENT_FALLBACK,
 };
