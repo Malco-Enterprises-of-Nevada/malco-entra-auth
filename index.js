@@ -339,10 +339,9 @@ function createEntraAuth(opts) {
     // keeps it there, so a failed local login doesn't bounce through Microsoft again.
     const silentFrom = pending && pending.silentFrom && q.state === pending.state ? pending.silentFrom : null;
     const deny = (status, message, details, text, level = 'warn') => {
-      if (!silentFrom) {
-        logger[level](details, text);
-        return denyError(res, status, message);
-      }
+      // A failed token exchange is our fault (an expired client secret), so it always reaches the alerts.
+      if (!silentFrom || details.event === SsoDeniedEvent.TOKEN_EXCHANGE) logger[level](details, text);
+      if (!silentFrom) return denyError(res, status, message);
       // The SSO alerts match the text SSO_LOGIN_DENIED anywhere in a line, so keep it out of this one.
       const reason = details.event.replace('SSO_LOGIN_', '');
       if (logger.info) logger.info({ ...details, event: SSO_SILENT_FALLBACK, reason }, 'Silent SSO not possible, showing the login page');

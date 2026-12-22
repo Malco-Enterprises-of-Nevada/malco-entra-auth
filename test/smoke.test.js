@@ -221,6 +221,13 @@ describe('silent sign-in (prompt=none)', () => {
     expect((await request(buildApp({ session: pending(undefined), onUser })).get(callback)).status).toBe(403);
   });
 
+  test('a failed token exchange is still logged as an error when silent', async () => {
+    jest.spyOn(msal.ConfidentialClientApplication.prototype, 'acquireTokenByCode').mockRejectedValue(new Error('invalid_client'));
+    const res = await request(buildApp({ session: pending('/login') })).get('/auth/microsoft/callback?state=s&code=c');
+    expect(res.headers.location).toBe('/login');
+    expect(warns[0].event).toBe('SSO_LOGIN_DENIED_TOKEN_EXCHANGE');
+  });
+
   test('a callback whose state does not match still fails closed', async () => {
     const res = await request(buildApp({ session: pending('/login') })).get('/auth/microsoft/callback?state=other&error=login_required');
     expect(res.status).toBe(403);
