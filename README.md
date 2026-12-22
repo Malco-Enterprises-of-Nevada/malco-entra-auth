@@ -63,7 +63,17 @@ router.get('/login', autoSignIn({ getReturnTo: () => '/dashboard' }), renderLogi
 
 When SSO is on, it redirects to `<basePath>/login?returnTo=<sanitized path>`.
 Entra still has the browser session, so the employee lands signed in without
-a prompt. It renders the app's own login page instead when:
+a prompt.
+
+While local login is on (`localLoginEnabled()`), the attempt is silent
+(`prompt=none`), so Microsoft never shows a page. Someone with no Microsoft
+session, more than one, or an account the app turns away comes straight back to
+the app's own login page. That page then stays for 15 minutes (`entra_local`
+cookie), and the attempt is logged as `SSO_SILENT_FALLBACK`, not as a denied
+sign-in. The "Sign in with Microsoft" button still prompts as usual. With local
+login off, `autoSignIn` prompts too, because there is no other way in.
+
+It renders the app's own login page instead when:
 
 - SSO is off (`enabled`, default `ssoEnabled()`), or the request isn't a
   top-level navigation: a fetch, a service-worker precache, or a page loading
@@ -85,7 +95,7 @@ a prompt. It renders the app's own login page instead when:
 Options: `basePath` (default `/auth/microsoft`), `enabled`, `getReturnTo(req)`
 (default `req.query.returnTo`), `isSignedIn(req)` (default `false`; when true
 the request goes to the app's handler, which forwards signed-in users),
-`skipParams`.
+`skipParams`, `silent` (default `localLoginEnabled`).
 
 #### Logging out through Microsoft
 
@@ -118,7 +128,8 @@ flipped off by setting `AUTH_LOCAL_ENABLED=false`.
 ## Exports
 
 `createEntraAuth`, `autoSignIn`, `markSignedOut`, `signedCookieStateStore`, `sessionStateStore`,
-`sanitizeReturnTo`, `domainAllowed`, `SsoDeniedEvent`, `SSO_LOGIN_SUCCESS`
+`sanitizeReturnTo`, `domainAllowed`, `SsoDeniedEvent`, `SSO_LOGIN_SUCCESS`,
+`SSO_SILENT_FALLBACK`
 (and `ssoEnabled` / `localLoginEnabled` from `malco-entra-auth/flags`).
 
 ## Release

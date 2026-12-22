@@ -139,6 +139,94 @@ describe('router mount (session-app shape)', () => {
   });
 });
 
+describe('silent sign-in (prompt=none)', () => {
+  const msal = require('@azure/msal-node');
+  const infos = [];
+  const warns = [];
+  const buildApp = ({ session = {}, onUser = async () => {} } = {}) => {
+    const app = express();
+    app.set('views', false); // no view engine here: deny pages go out as text
+    app.use((req, _res, next) => {
+      req.session = session;
+      session.save = (cb) => cb();
+      next();
+    });
+    app.use(
+      '/auth/microsoft',
+      createEntraAuth({
+        tenantId: '11111111-1111-1111-1111-111111111111',
+        clientId: 'test-client-id',
+        clientSecret: 'test-client-secret',
+        redirectUri: 'http://localhost/auth/microsoft/callback',
+        onUser,
+        logger: { warn: (d) => warns.push(d), error: (d) => warns.push(d), info: (d) => infos.push(d) },
+      })
+    );
+    app.get('/login', autoSignIn({ enabled: () => true, silent: () => true }), (req, res) => res.send('login page'));
+    return app;
+  };
+  const pending = (silentFrom) => ({ entraAuth: { state: 's', verifier: 'v', returnTo: '/home', silentFrom } });
+  let urlSpy;
+  beforeEach(() => {
+    infos.length = 0;
+    warns.length = 0;
+    urlSpy = jest
+      .spyOn(msal.ConfidentialClientApplication.prototype, 'getAuthCodeUrl')
+      .mockResolvedValue('https://login.microsoftonline.com/x');
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  test('the login page starts a prompt=none attempt; the button does not', async () => {
+    const session = {};
+    const app = buildApp({ session });
+    const page = await request(app).get('/login?returnTo=%2Fclaims');
+    await request(app).get(page.headers.location);
+    expect(urlSpy.mock.calls[0][0].prompt).toBe('none');
+    expect(session.entraAuth).toMatchObject({ returnTo: '/claims', silentFrom: '/login?returnTo=%2Fclaims' });
+    await request(app).get('/auth/microsoft/login?returnTo=%2Fclaims');
+    expect(urlSpy.mock.calls[1][0].prompt).toBeUndefined();
+    expect(session.entraAuth.silentFrom).toBeUndefined();
+  });
+
+  test('silentFrom cannot send anyone off this origin', async () => {
+    const session = {};
+    await request(buildApp({ session })).get('/auth/microsoft/login?silentFrom=%2F%2Fevil.com');
+    expect(session.entraAuth.silentFrom).toBe('/');
+  });
+
+  test('no Microsoft session: back to the login page, which then stays put, and no denied event', async () => {
+    const app = buildApp({ session: pending('/login?returnTo=%2Fclaims') });
+    const res = await request(app).get('/auth/microsoft/callback?state=s&error=login_required');
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe('/login?returnTo=%2Fclaims');
+    const local = res.headers['set-cookie'].find((c) => c.startsWith('entra_local=1'));
+    expect((await request(app).get(res.headers.location).set('Cookie', local.split(';')[0])).text).toBe('login page');
+    expect(warns).toHaveLength(0);
+    expect(infos[0].event).toBe('SSO_SILENT_FALLBACK');
+    expect(JSON.stringify(infos)).not.toContain('SSO_LOGIN_DENIED');
+  });
+
+  test('a Microsoft account the app turns away: login page when silent, 403 from the button', async () => {
+    jest.spyOn(msal.ConfidentialClientApplication.prototype, 'acquireTokenByCode').mockResolvedValue({
+      idToken: 'id-token',
+      idTokenClaims: { oid: 'o', preferred_username: 'a@budgetlasvegas.com', name: 'A', roles: [] },
+    });
+    const onUser = async () => {
+      throw new Error('no role');
+    };
+    const callback = '/auth/microsoft/callback?state=s&code=c';
+    const silent = await request(buildApp({ session: pending('/login'), onUser })).get(callback);
+    expect(silent.status).toBe(302);
+    expect(silent.headers.location).toBe('/login');
+    expect((await request(buildApp({ session: pending(undefined), onUser })).get(callback)).status).toBe(403);
+  });
+
+  test('a callback whose state does not match still fails closed', async () => {
+    const res = await request(buildApp({ session: pending('/login') })).get('/auth/microsoft/callback?state=other&error=login_required');
+    expect(res.status).toBe(403);
+  });
+});
+
 describe('markSignedOut', () => {
   test('sets a short-lived, HttpOnly signed-out mark', async () => {
     const app = express();
@@ -158,7 +246,7 @@ describe('markSignedOut', () => {
 describe('autoSignIn (login page forwards straight to Microsoft)', () => {
   const buildApp = (opts = {}) => {
     const app = express();
-    app.get('/login', autoSignIn({ enabled: () => true, ...opts }), (req, res) => res.send('login page'));
+    app.get('/login', autoSignIn({ enabled: () => true, silent: () => false, ...opts }), (req, res) => res.send('login page'));
     return app;
   };
   const setCookies = (res) => res.headers['set-cookie'] || [];
