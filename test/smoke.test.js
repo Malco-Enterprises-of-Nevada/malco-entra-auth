@@ -66,6 +66,8 @@ describe('auth flags', () => {
     expect(localLoginEnabled()).toBe(true); // still on until flipped
     process.env.AUTH_LOCAL_ENABLED = 'false';
     expect(localLoginEnabled()).toBe(false); // flipped off post-verification
+    process.env.ENTRA_SSO_ENABLED = 'false';
+    expect(localLoginEnabled()).toBe(true); // SSO kill switch pulled -> break-glass comes back
   });
 });
 
