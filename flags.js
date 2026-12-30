@@ -7,6 +7,6 @@
  */
 const ssoEnabled = () => process.env.ENTRA_SSO_ENABLED !== 'false' && !!process.env.ENTRA_CLIENT_ID;
 const localLoginEnabled = () =>
-  process.env.AUTH_LOCAL_ENABLED !== 'false' || !process.env.ENTRA_CLIENT_ID;
+  process.env.AUTH_LOCAL_ENABLED !== 'false' || !ssoEnabled();
 
 module.exports = { ssoEnabled, localLoginEnabled };
