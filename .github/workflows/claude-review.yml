@@ -7,7 +7,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   review:
-    uses: Malco-Enterprises-of-Nevada/.github/.github/workflows/claude-review.yml@9236510c985e0821a464261641b22981c445965f # main as of 2026-12-03
+    uses: Malco-Enterprises-of-Nevada/.github/.github/workflows/claude-review.yml@5dab4fc128ecb39e8eefaa97829fc00c3f041414 # v1.0.0
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
